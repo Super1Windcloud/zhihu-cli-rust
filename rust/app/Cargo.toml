@@ -1,0 +1,34 @@
+[package]
+name = "zhihu-cli"
+version = "0.2.4"
+edition = "2024"
+rust-version = "1.88"
+description = "知乎命令行工具"
+license = "Apache-2.0"
+repository = "https://github.com/BAIGUANGMEI/zhihu-cli"
+
+[[bin]]
+name = "zhihu"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+comfy-table = "7"
+env_logger = { version = "0.11", default-features = false }
+hmac = "0.12"
+html-escape = "0.2"
+httpdate = "1"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
+indexmap = { version = "2", features = ["serde"] }
+log = "0.4"
+md5 = "0.8"
+qrcode = { version = "0.14", default-features = false, features = ["image"] }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "cookies", "gzip", "json", "rustls-tls-native-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha1 = "0.10"
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
