@@ -1,5 +1,5 @@
 [package]
-name = "zhihu-cli"
+name = "zhihu"
 version = "0.2.4"
 edition = "2024"
 rust-version = "1.88"
@@ -20,13 +20,27 @@ env_logger = { version = "0.11", default-features = false }
 hmac = "0.12"
 html-escape = "0.2"
 httpdate = "1"
-image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
+image = { version = "0.25", default-features = false, features = [
+    "bmp",
+    "gif",
+    "ico",
+    "jpeg",
+    "png",
+    "tiff",
+    "webp",
+] }
 indexmap = { version = "2", features = ["serde"] }
 log = "0.4"
 md5 = "0.8"
 qrcode = { version = "0.14", default-features = false, features = ["image"] }
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "cookies", "gzip", "json", "rustls-tls-native-roots"] }
+reqwest = { version = "0.12", default-features = false, features = [
+    "blocking",
+    "cookies",
+    "gzip",
+    "json",
+    "rustls-tls-native-roots",
+] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha1 = "0.10"
