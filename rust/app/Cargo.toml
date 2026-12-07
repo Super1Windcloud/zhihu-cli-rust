@@ -1,11 +1,12 @@
 [package]
 name = "zhihu"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.88"
 description = "知乎命令行工具"
 license = "Apache-2.0"
-repository = "https://github.com/BAIGUANGMEI/zhihu-cli"
+license-file = "../../LICENSE"
+repository = "https://github.com/Super1Windcloud/zhihu-cli-rust"
 
 [[bin]]
 name = "zhihu"
