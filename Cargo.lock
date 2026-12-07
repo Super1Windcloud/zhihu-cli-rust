@@ -2235,7 +2235,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "zhihu-cli"
+name = "zhihu"
 version = "0.2.4"
 dependencies = [
  "anyhow",
