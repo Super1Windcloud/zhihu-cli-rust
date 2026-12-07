@@ -43,12 +43,18 @@ fn read_cookies(directory: &Path) -> Result<Option<Cookies>> {
         Err(error) => return Err(error).context("Failed to read saved cookies"),
     };
 
-    let Ok(SavedCookies { cookies }) = serde_json::from_slice::<SavedCookies<Cookies>>(&bytes)
+    let Ok(SavedCookies { cookies }) =
+        serde_json::from_slice::<SavedCookies<IndexMap<String, Value>>>(&bytes)
     else {
         log::debug!("Ignoring unreadable saved cookie JSON");
         return Ok(None);
     };
-    Ok(Some(cookies))
+    Ok(Some(
+        cookies
+            .into_iter()
+            .map(|(name, value)| (name, display::python_text(&value)))
+            .collect(),
+    ))
 }
 
 fn save_cookies(directory: &Path, cookies: &Cookies) -> Result<()> {
@@ -93,7 +99,7 @@ fn parse_cookies(header: &str) -> Cookies {
         .collect()
 }
 
-fn has_required_cookies(cookies: &Cookies) -> bool {
+pub(super) fn has_required_cookies(cookies: &Cookies) -> bool {
     REQUIRED_COOKIES
         .iter()
         .all(|name| cookies.contains_key(*name))
@@ -166,18 +172,7 @@ fn verified(cookies: &Cookies) -> Option<bool> {
         return None;
     }
     let name = display::text(&info["name"]);
-    Some((!name.is_empty() && name != "知乎用户") || truthy(&info["id"]))
-}
-
-fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(value) => *value,
-        Value::Number(value) => value.as_f64().is_some_and(|number| number != 0.0),
-        Value::String(value) => !value.is_empty(),
-        Value::Array(value) => !value.is_empty(),
-        Value::Object(value) => !value.is_empty(),
-    }
+    Some((!name.is_empty() && name != "知乎用户") || display::truthy(&info["id"]))
 }
 
 pub(crate) fn login(qrcode: bool, cookie: Option<&str>) -> Result<()> {
@@ -212,10 +207,13 @@ pub(crate) fn login(qrcode: bool, cookie: Option<&str>) -> Result<()> {
     display::info("Launching QR code login…");
     let cookies =
         qrcode::login(&directory).map_err(|error| anyhow::anyhow!("Login failed: {error:#}"))?;
+    save_cookies(&directory, &cookies)?;
     if verified(&cookies) == Some(false) {
+        if read_cookies(&directory)?.as_ref() == Some(&cookies) {
+            remove_cookies(&directory)?;
+        }
         bail!("Login completed but session is invalid — please retry");
     }
-    save_cookies(&directory, &cookies)?;
     display::success("Login successful — cookie saved");
     Ok(())
 }
@@ -230,8 +228,7 @@ pub(crate) fn logout() -> Result<()> {
 }
 
 pub(crate) fn status() -> Result<()> {
-    let authenticated =
-        read_cookies(&config_dir()?)?.is_some_and(|cookies| has_required_cookies(&cookies));
+    let authenticated = load_cookies()?.is_some();
     if !authenticated {
         display::error("Not authenticated");
         display::hint("Run zhihu login --qrcode or zhihu login --cookie");

@@ -89,6 +89,7 @@ fn validates_arguments_before_authentication() {
         &["search", "测试", "--type", "bad"][..],
         &["answers", "123", "--sort", "bad"],
         &["question", "not-an-id"],
+        &["question", "-32"],
         &["answer"],
         &["unknown-command"],
     ] {
@@ -101,14 +102,21 @@ fn validates_arguments_before_authentication() {
             "search",
             "中文问题 😀",
             "-t",
+            "invalid",
+            "-t",
             "topic",
             "-l",
-            "3",
+            "invalid",
+            "-l",
+            "-١_٨٤٤٦٧٤٤٠٧٣٧٠٩٥٥١٦١٧",
             "-a",
             "0",
             "--json",
         ],
     );
+    assert_eq!(result.status.code(), Some(1));
+    assert!(stdout(&result).contains("Not authenticated"));
+    let result = run(home.path(), &["question", "０３_٢"]);
     assert_eq!(result.status.code(), Some(1));
     assert!(stdout(&result).contains("Not authenticated"));
 }
@@ -151,19 +159,16 @@ fn cookie_file_uses_legacy_schema_and_logout_clears_it() {
 }
 
 #[test]
-fn status_does_not_make_network_requests_to_repair_partial_cookies() {
+fn status_can_read_legacy_non_string_cookie_values() {
     let home = TempDir::new().expect("create isolated home");
     let directory = home.path().join(".zhihu-cli");
     fs::create_dir(&directory).expect("create config directory");
-    let partial = r#"{"cookies":{"z_c0":"fixture"}}"#;
+    let saved = r#"{"cookies":{"z_c0":"fixture","_xsrf":"test","d_c0":123}}"#;
     let file = directory.join("cookies.json");
-    fs::write(&file, partial).expect("write legacy cookie");
+    fs::write(&file, saved).expect("write legacy cookie");
     let result = run(home.path(), &["status"]);
-    assert_eq!(result.status.code(), Some(1));
-    assert_eq!(
-        fs::read_to_string(file).expect("read legacy cookie"),
-        partial
-    );
+    assert!(result.status.success());
+    assert_eq!(fs::read_to_string(file).expect("read legacy cookie"), saved);
 }
 
 #[test]

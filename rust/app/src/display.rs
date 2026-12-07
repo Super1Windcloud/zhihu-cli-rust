@@ -1,7 +1,7 @@
 use std::io::{self, Write as _};
 use std::sync::LazyLock;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use comfy_table::{ContentArrangement, Table, presets::UTF8_FULL_CONDENSED};
 use regex::Regex;
 use serde_json::Value;
@@ -71,6 +71,52 @@ pub(crate) fn format_count(value: &Value) -> String {
 
 pub(crate) fn items(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
+}
+
+pub(crate) fn object(value: Value) -> Result<Value> {
+    require_object(&value)?;
+    Ok(value)
+}
+
+pub(crate) fn require_object(value: &Value) -> Result<()> {
+    ensure!(
+        value.is_object(),
+        "'{}' object has no attribute 'get'",
+        type_name(value)
+    );
+    Ok(())
+}
+
+pub(crate) fn type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "NoneType",
+        Value::Bool(_) => "bool",
+        Value::Number(number) if number.is_f64() => "float",
+        Value::Number(_) => "int",
+        Value::String(_) => "str",
+        Value::Array(_) => "list",
+        Value::Object(_) => "dict",
+    }
+}
+
+pub(crate) fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64().is_none_or(|number| number != 0.0),
+        Value::String(value) => !value.is_empty(),
+        Value::Array(value) => !value.is_empty(),
+        Value::Object(value) => !value.is_empty(),
+    }
+}
+
+pub(crate) fn python_text(value: &Value) -> String {
+    match value {
+        Value::Null => "None".to_owned(),
+        Value::Bool(true) => "True".to_owned(),
+        Value::Bool(false) => "False".to_owned(),
+        other => scalar(other),
+    }
 }
 
 pub(crate) fn text(value: &Value) -> &str {

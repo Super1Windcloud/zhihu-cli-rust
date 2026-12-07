@@ -1,5 +1,4 @@
 use std::fs;
-use std::io::Cursor;
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,14 +16,17 @@ use sha1::Sha1;
 use uuid::Uuid;
 
 use super::{LoginError, REQUEST_TIMEOUT, SESSION_EXPIRED, ZhihuClient, endpoint, excerpt, send};
+use crate::display::{object, python_text, require_object, truthy};
+
+mod dimensions;
 
 const MAX_IMAGE_POLLS: usize = 15;
 const IMAGE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 pub(crate) struct ImageInfo {
-    src: String,
-    original_src: String,
+    src: Value,
+    original_src: Value,
     watermark: Value,
     watermark_src: Value,
     width: u32,
@@ -41,8 +43,10 @@ impl ImageInfo {
             width,
             height,
         } = self;
-        let watermark = value_text(watermark);
-        let watermark_src = value_text(watermark_src);
+        let src = python_text(src);
+        let original_src = python_text(original_src);
+        let watermark = python_text(watermark);
+        let watermark_src = python_text(watermark_src);
         format!(
             "<img src=\"{src}\" data-caption=\"\" data-size=\"normal\" \
              data-rawwidth=\"{width}\" data-rawheight=\"{height}\" \
@@ -82,27 +86,21 @@ impl ZhihuClient {
         .json()
         .context("Invalid image registration response")?;
 
-        let upload = &result["upload_file"];
-        let image_id = identifier(&upload["image_id"])
-            .context("Image registration did not return image_id")?;
-        let (width, height) = image::ImageReader::new(Cursor::new(bytes.as_slice()))
-            .with_guessed_format()
-            .ok()
-            .and_then(|reader| reader.into_dimensions().ok())
-            .unwrap_or_default();
-        match upload["state"].as_i64() {
-            Some(1) => {}
-            Some(2) => {
-                let key = required_text(upload, "object_key")?;
-                self.upload_to_oss(key, &result["upload_token"], bytes)?;
-            }
-            _ => bail!("Unexpected image state: {}", value_text(&upload["state"])),
+        let upload = required_field(&result, "upload_file")?;
+        let image_id = python_text(required_field(upload, "image_id")?);
+        let state = required_field(upload, "state")?;
+        if state.as_f64() == Some(2.0) {
+            let key = python_text(required_field(upload, "object_key")?);
+            self.upload_to_oss(&key, required_field(&result, "upload_token")?, bytes)?;
+        } else if state.as_f64() != Some(1.0) && state != true {
+            bail!("Unexpected image state: {}", python_text(state));
         }
 
         let data = self.poll_image(&image_id)?;
+        let (width, height) = dimensions::read(path).unwrap_or_default();
         Ok(ImageInfo {
-            src: required_text(&data, "src")?.to_owned(),
-            original_src: required_text(&data, "original_src")?.to_owned(),
+            src: required_field(&data, "src")?.clone(),
+            original_src: required_field(&data, "original_src")?.clone(),
             watermark: data
                 .get("watermark")
                 .cloned()
@@ -143,6 +141,7 @@ impl ZhihuClient {
             let data: Value = expect_status(response, "Image poll failed", &[StatusCode::OK])?
                 .json()
                 .context("Invalid image status response")?;
+            require_object(&data)?;
             if data["status"] == "success" {
                 return Ok(data);
             }
@@ -156,6 +155,10 @@ impl ZhihuClient {
         let request = self.session.post(url).json(&json!({"action": action}));
         let response = send_authenticated(request, "Create draft failed", &[StatusCode::OK])?;
         let data: Value = response.json().context("Invalid draft response")?;
+        require_object(&data)?;
+        if let Some(payload) = data.get("data") {
+            require_object(payload)?;
+        }
         identifier(&data["data"]["content_id"]).context("Draft created but no content_id returned")
     }
 
@@ -171,14 +174,17 @@ impl ZhihuClient {
             "Publish failed",
             &[StatusCode::OK, StatusCode::CREATED],
         )?;
-        let data = response.json().unwrap_or_else(|_| json!({}));
+        let data = object(response.json().unwrap_or_else(|_| json!({})))?;
         let code = &data["code"];
         if !code.is_null() && code.as_f64() != Some(0.0) && code.as_bool() != Some(false) {
             let message = ["message", "toast_message"]
                 .iter()
-                .find_map(|key| data[*key].as_str().filter(|message| !message.is_empty()))
-                .unwrap_or("Unknown error");
+                .find_map(|key| data.get(*key).filter(|message| truthy(message)))
+                .map_or_else(|| "Unknown error".to_owned(), python_text);
             bail!("Publish failed: {message}");
+        }
+        if let Some(payload) = data.get("data") {
+            require_object(payload)?;
         }
         Ok(data["data"]["result"]
             .as_str()
@@ -287,6 +293,7 @@ impl ZhihuClient {
         let response =
             send_authenticated(request, "Create article draft failed", &[StatusCode::OK])?;
         let draft: Value = response.json().context("Invalid draft response")?;
+        require_object(&draft)?;
         let draft_id = identifier(&draft["id"]).context("Draft created but no ID returned")?;
 
         let mut update = json!({"title": title, "content": content});
@@ -343,27 +350,18 @@ fn send_authenticated(
 }
 
 fn required_text<'a>(data: &'a Value, key: &str) -> Result<&'a str> {
-    data[key]
+    required_field(data, key)?
         .as_str()
         .with_context(|| format!("Missing or invalid {key}"))
 }
 
-fn identifier(value: &Value) -> Option<String> {
-    match value {
-        Value::String(value) if !value.is_empty() => Some(value.to_owned()),
-        Value::Number(value) if value.as_f64() != Some(0.0) => Some(value.to_string()),
-        _ => None,
-    }
+fn required_field<'a>(data: &'a Value, key: &str) -> Result<&'a Value> {
+    require_object(data)?;
+    data.get(key).with_context(|| format!("'{key}'"))
 }
 
-fn value_text(value: &Value) -> String {
-    match value {
-        Value::String(value) => value.to_owned(),
-        Value::Null => "None".into(),
-        Value::Bool(true) => "True".into(),
-        Value::Bool(false) => "False".into(),
-        other => other.to_string(),
-    }
+fn identifier(value: &Value) -> Option<String> {
+    truthy(value).then(|| python_text(value))
 }
 
 fn oss_headers(key: &str, token: &Value, date: &str) -> Result<HeaderMap> {
@@ -465,11 +463,11 @@ mod tests {
     #[test]
     fn registered_image_is_polled_and_dimensions_come_from_file_bytes() {
         let mut file = tempfile::NamedTempFile::new().expect("temporary image fixture");
-        image::DynamicImage::new_rgba8(2, 3)
-            .write_to(file.as_file_mut(), image::ImageFormat::Png)
-            .expect("write PNG fixture");
+        image::DynamicImage::new_rgb8(2, 3)
+            .write_to(file.as_file_mut(), image::ImageFormat::Pnm)
+            .expect("write PNM fixture");
         let (client, server) = mock_client(vec![
-            (200, json!({"upload_file": {"image_id": 123, "state": 1}})),
+            (200, json!({"upload_file": {"image_id": 123, "state": 1.0}})),
             (
                 200,
                 json!({"status": "success", "src": "https://pic-private.zhihu.com/img.jpg", "original_src": "https://pic-private.zhihu.com/src.jpg"}),

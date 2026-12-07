@@ -2,7 +2,9 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::authenticated_client;
-use crate::display::{format_count, info, items, json, strip_html, table, text};
+use crate::display::{
+    format_count, info, items, json, object, require_object, strip_html, table, text,
+};
 
 pub(crate) fn user(url_token: &str, as_json: bool) -> Result<()> {
     let profile = authenticated_client()?
@@ -11,6 +13,7 @@ pub(crate) fn user(url_token: &str, as_json: bool) -> Result<()> {
     if as_json {
         return json(&profile);
     }
+    require_object(&profile)?;
 
     let mut rows = vec![vec![
         "Name".to_owned(),
@@ -40,9 +43,10 @@ pub(crate) fn user(url_token: &str, as_json: bool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn user_answers(url_token: &str, limit: i64, as_json: bool) -> Result<()> {
+pub(crate) fn user_answers(url_token: &str, limit: &str, as_json: bool) -> Result<()> {
     let results = authenticated_client()?
-        .get_user_answers(url_token, 0, limit, "created")
+        .get_user_answers(url_token, "0", limit, "created")
+        .and_then(object)
         .context("Failed to fetch answers")?;
     show_list(
         &results,
@@ -60,9 +64,10 @@ pub(crate) fn user_answers(url_token: &str, limit: i64, as_json: bool) -> Result
     )
 }
 
-pub(crate) fn user_articles(url_token: &str, limit: i64, as_json: bool) -> Result<()> {
+pub(crate) fn user_articles(url_token: &str, limit: &str, as_json: bool) -> Result<()> {
     let results = authenticated_client()?
-        .get_user_articles(url_token, 0, limit, "created")
+        .get_user_articles(url_token, "0", limit, "created")
+        .and_then(object)
         .context("Failed to fetch articles")?;
     show_list(
         &results,
@@ -80,9 +85,10 @@ pub(crate) fn user_articles(url_token: &str, limit: i64, as_json: bool) -> Resul
     )
 }
 
-pub(crate) fn followers(url_token: &str, limit: i64, as_json: bool) -> Result<()> {
+pub(crate) fn followers(url_token: &str, limit: &str, as_json: bool) -> Result<()> {
     let results = authenticated_client()?
-        .get_followers(url_token, 0, limit)
+        .get_followers(url_token, "0", limit)
+        .and_then(object)
         .context("Failed to fetch followers")?;
     show_list(
         &results,
@@ -94,9 +100,10 @@ pub(crate) fn followers(url_token: &str, limit: i64, as_json: bool) -> Result<()
     )
 }
 
-pub(crate) fn following(url_token: &str, limit: i64, as_json: bool) -> Result<()> {
+pub(crate) fn following(url_token: &str, limit: &str, as_json: bool) -> Result<()> {
     let results = authenticated_client()?
-        .get_following(url_token, 0, limit)
+        .get_following(url_token, "0", limit)
+        .and_then(object)
         .context("Failed to fetch following")?;
     show_list(
         &results,

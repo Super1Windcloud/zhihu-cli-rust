@@ -1,7 +1,9 @@
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use anyhow::Result;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use regex::Regex;
 
 use crate::interact::DeleteKind;
 use crate::{auth, content, interact, user};
@@ -31,8 +33,8 @@ struct JsonOutput {
 #[derive(Args)]
 struct ListOptions {
     /// Maximum number of items.
-    #[arg(short, long, default_value_t = 10, allow_negative_numbers = true)]
-    limit: i64,
+    #[arg(short, long, default_value = "10", allow_hyphen_values = true)]
+    limit: String,
     #[command(flatten)]
     output: JsonOutput,
 }
@@ -40,8 +42,8 @@ struct ListOptions {
 #[derive(Args)]
 struct ExpandedAnswers {
     /// Answers per question (0=hide).
-    #[arg(short, long, default_value_t = 3, allow_negative_numbers = true)]
-    answers: i64,
+    #[arg(short, long, default_value = "3", allow_hyphen_values = true)]
+    answers: String,
     #[command(flatten)]
     output: JsonOutput,
 }
@@ -67,7 +69,7 @@ enum Command {
     },
     /// Clear saved credentials.
     Logout,
-    /// Check authentication status (offline).
+    /// Check saved authentication and restore missing cookies.
     Status,
     /// Show current user profile.
     Whoami(JsonOutput),
@@ -75,52 +77,52 @@ enum Command {
     Search {
         query: String,
         /// Search scope.
-        #[arg(short = 't', long = "type", default_value = "general", value_parser = ["general", "people", "topic"])]
+        #[arg(short = 't', long = "type", default_value = "general")]
         search_type: String,
         /// Maximum number of results.
-        #[arg(short, long, default_value_t = 10, allow_negative_numbers = true)]
-        limit: i64,
+        #[arg(short, long, default_value = "10", allow_hyphen_values = true)]
+        limit: String,
         #[command(flatten)]
         expanded: ExpandedAnswers,
     },
     /// Show the Zhihu hot list.
     Hot {
         /// Number of hot questions.
-        #[arg(short, long, default_value_t = 50, allow_negative_numbers = true)]
-        limit: i64,
+        #[arg(short, long, default_value = "50", allow_hyphen_values = true)]
+        limit: String,
         #[command(flatten)]
         expanded: ExpandedAnswers,
     },
     /// View question details.
     Question {
-        #[arg(value_parser = decimal_id, allow_negative_numbers = true)]
+        #[arg(value_parser = decimal)]
         question_id: String,
         #[command(flatten)]
         output: JsonOutput,
     },
     /// List answers for a question.
     Answers {
-        #[arg(value_parser = decimal_id, allow_negative_numbers = true)]
+        #[arg(value_parser = decimal)]
         question_id: String,
         /// Number of answers.
-        #[arg(short, long, default_value_t = 5, allow_negative_numbers = true)]
-        limit: i64,
+        #[arg(short, long, default_value = "5", allow_hyphen_values = true)]
+        limit: String,
         /// Sort order.
-        #[arg(long, default_value = "default", value_parser = ["default", "created"])]
+        #[arg(long, default_value = "default")]
         sort: String,
         #[command(flatten)]
         output: JsonOutput,
     },
     /// View answer details.
     Answer {
-        #[arg(value_parser = decimal_id, allow_negative_numbers = true)]
+        #[arg(value_parser = decimal)]
         answer_id: String,
         /// Show comments.
         #[arg(short, long)]
         comments: bool,
         /// Number of comments (0=all).
-        #[arg(short, long, default_value_t = 0, allow_negative_numbers = true)]
-        limit: i64,
+        #[arg(short, long, default_value = "0", allow_hyphen_values = true)]
+        limit: String,
         #[command(flatten)]
         output: JsonOutput,
     },
@@ -129,15 +131,15 @@ enum Command {
     /// Show recommended content with comments.
     Feeds {
         /// Number of feed items.
-        #[arg(short, long, default_value_t = 6, allow_negative_numbers = true)]
-        limit: i64,
+        #[arg(short, long, default_value = "6", allow_hyphen_values = true)]
+        limit: String,
         /// Comments per item (0=hide).
-        #[arg(short, long, default_value_t = 10, allow_negative_numbers = true)]
-        comment_limit: i64,
+        #[arg(short, long, default_value = "10", allow_hyphen_values = true)]
+        comment_limit: String,
     },
     /// View topic details and hot questions.
     Topic {
-        #[arg(value_parser = decimal_id, allow_negative_numbers = true)]
+        #[arg(value_parser = decimal)]
         topic_id: String,
         #[command(flatten)]
         output: JsonOutput,
@@ -174,7 +176,7 @@ enum Command {
     },
     /// Vote on an answer.
     Vote {
-        #[arg(value_parser = decimal_id, allow_negative_numbers = true)]
+        #[arg(value_parser = decimal)]
         answer_id: String,
         /// Upvote (default).
         #[arg(long, overrides_with = "neutral")]
@@ -185,7 +187,7 @@ enum Command {
     },
     /// Follow or unfollow a question.
     FollowQuestion {
-        #[arg(value_parser = decimal_id, allow_negative_numbers = true)]
+        #[arg(value_parser = decimal)]
         question_id: String,
         /// Unfollow instead.
         #[arg(long)]
@@ -236,14 +238,90 @@ enum Command {
     /// Show recent notifications.
     Notifications {
         /// Pagination offset (from paging.next).
-        #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
-        offset: i64,
+        #[arg(long, default_value = "0", allow_hyphen_values = true)]
+        offset: String,
         #[command(flatten)]
         options: ListOptions,
     },
 }
 
+impl Command {
+    fn validate_options(&mut self) -> Result<(), clap::Error> {
+        match self {
+            Self::Search {
+                search_type,
+                limit,
+                expanded,
+                ..
+            } => {
+                validate_choice(search_type, "--type", &["general", "people", "topic"])?;
+                normalize_decimal(limit, "--limit")?;
+                normalize_decimal(&mut expanded.answers, "--answers")
+            }
+            Self::Hot { limit, expanded } => {
+                normalize_decimal(limit, "--limit")?;
+                normalize_decimal(&mut expanded.answers, "--answers")
+            }
+            Self::Answers { limit, sort, .. } => {
+                validate_choice(sort, "--sort", &["default", "created"])?;
+                normalize_decimal(limit, "--limit")
+            }
+            Self::Answer { limit, .. } => normalize_decimal(limit, "--limit"),
+            Self::Feeds {
+                limit,
+                comment_limit,
+            } => {
+                normalize_decimal(limit, "--limit")?;
+                normalize_decimal(comment_limit, "--comment-limit")
+            }
+            Self::Feed(options)
+            | Self::UserAnswers { options, .. }
+            | Self::UserArticles { options, .. }
+            | Self::Followers { options, .. }
+            | Self::Following { options, .. }
+            | Self::Collections(options) => normalize_decimal(&mut options.limit, "--limit"),
+            Self::Notifications { offset, options } => {
+                normalize_decimal(offset, "--offset")?;
+                normalize_decimal(&mut options.limit, "--limit")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn normalize_decimal(value: &mut String, option: &str) -> Result<(), clap::Error> {
+    *value = decimal(value).map_err(|error| invalid_option(option, error))?;
+    Ok(())
+}
+
+fn validate_choice(value: &str, option: &str, choices: &[&str]) -> Result<(), clap::Error> {
+    if !choices.contains(&value) {
+        return Err(invalid_option(
+            option,
+            &format!("expected one of {}", choices.join(", ")),
+        ));
+    }
+    Ok(())
+}
+
+fn invalid_option(option: &str, reason: &str) -> clap::Error {
+    clap::Error::raw(
+        clap::error::ErrorKind::ValueValidation,
+        format!("{option}: {reason}"),
+    )
+}
+
 impl Cli {
+    pub(crate) fn parse_args() -> Result<Self, clap::Error> {
+        let mut matches = Self::command()
+            .args_override_self(true)
+            .mut_subcommands(|command| command.args_override_self(true))
+            .try_get_matches()?;
+        let mut cli = Self::from_arg_matches_mut(&mut matches)?;
+        cli.command.validate_options()?;
+        Ok(cli)
+    }
+
     pub(crate) fn run(self) -> Result<()> {
         match self.command {
             Command::Login { qrcode, cookie } => auth::login(qrcode, cookie.as_deref()),
@@ -258,12 +336,12 @@ impl Cli {
             } => content::search(
                 &query,
                 &search_type,
-                limit,
-                expanded.answers,
+                &limit,
+                &expanded.answers,
                 expanded.output.json,
             ),
             Command::Hot { limit, expanded } => {
-                content::hot(limit, expanded.answers, expanded.output.json)
+                content::hot(&limit, &expanded.answers, expanded.output.json)
             }
             Command::Question {
                 question_id,
@@ -274,31 +352,31 @@ impl Cli {
                 limit,
                 sort,
                 output,
-            } => content::answers(&question_id, limit, output.json, &sort),
+            } => content::answers(&question_id, &limit, output.json, &sort),
             Command::Answer {
                 answer_id,
                 comments,
                 limit,
                 output,
-            } => content::answer(&answer_id, output.json, comments, limit),
-            Command::Feed(options) => content::feed(options.limit, options.output.json),
+            } => content::answer(&answer_id, output.json, comments, &limit),
+            Command::Feed(options) => content::feed(&options.limit, options.output.json),
             Command::Feeds {
                 limit,
                 comment_limit,
-            } => content::feeds(limit, comment_limit),
+            } => content::feeds(&limit, &comment_limit),
             Command::Topic { topic_id, output } => content::topic(&topic_id, output.json),
             Command::User { url_token, output } => user::user(&url_token, output.json),
             Command::UserAnswers { url_token, options } => {
-                user::user_answers(&url_token, options.limit, options.output.json)
+                user::user_answers(&url_token, &options.limit, options.output.json)
             }
             Command::UserArticles { url_token, options } => {
-                user::user_articles(&url_token, options.limit, options.output.json)
+                user::user_articles(&url_token, &options.limit, options.output.json)
             }
             Command::Followers { url_token, options } => {
-                user::followers(&url_token, options.limit, options.output.json)
+                user::followers(&url_token, &options.limit, options.output.json)
             }
             Command::Following { url_token, options } => {
-                user::following(&url_token, options.limit, options.output.json)
+                user::following(&url_token, &options.limit, options.output.json)
             }
             Command::Vote {
                 answer_id, neutral, ..
@@ -334,26 +412,54 @@ impl Cli {
                 interact::delete(DeleteKind::Article, &options.id, options.yes)
             }
             Command::Collections(options) => {
-                interact::collections(options.limit, options.output.json)
+                interact::collections(&options.limit, options.output.json)
             }
             Command::Notifications { offset, options } => {
-                interact::notifications(options.limit, offset, options.output.json)
+                interact::notifications(&options.limit, &offset, options.output.json)
             }
         }
     }
 }
 
-// Treat identifiers as decimal text so their precision does not depend on a machine integer.
-fn decimal_id(value: &str) -> Result<String, &'static str> {
+// Click converts arguments using Python's int(), including Unicode decimal digits.
+fn decimal(value: &str) -> Result<String, &'static str> {
+    const INVALID: &str = "expected a decimal integer";
     let signed = value.trim();
     let digits = signed.strip_prefix(['+', '-']).unwrap_or(signed);
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err("expected a decimal integer identifier");
+    let mut normalized = String::new();
+    for part in digits.split('_') {
+        if part.is_empty() {
+            return Err(INVALID);
+        }
+        for digit in part.chars() {
+            normalized.push(decimal_digit(digit).ok_or(INVALID)?);
+        }
     }
-    let digits = digits.trim_start_matches('0');
+    if normalized.len() > 4300 {
+        return Err(INVALID);
+    }
+    let digits = normalized.trim_start_matches('0');
     Ok(match (signed.starts_with('-'), digits) {
         (_, "") => "0".to_owned(),
         (true, digits) => format!("-{digits}"),
         (false, digits) => digits.to_owned(),
     })
+}
+
+fn decimal_digit(digit: char) -> Option<char> {
+    static DECIMAL_DIGIT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\p{Nd}$").expect("valid decimal digit pattern"));
+    if digit.is_ascii_digit() {
+        return Some(digit);
+    }
+    let is_decimal = |digit: char| DECIMAL_DIGIT.is_match(digit.encode_utf8(&mut [0; 4]));
+    if digit.is_ascii() || !is_decimal(digit) {
+        return None;
+    }
+    // Unicode assigns decimal digits in consecutive sets of ten, starting at zero.
+    let start = (0..u32::from(digit))
+        .rev()
+        .find(|&code| !char::from_u32(code).is_some_and(is_decimal))?
+        + 1;
+    char::from_digit((u32::from(digit) - start) % 10, 10)
 }

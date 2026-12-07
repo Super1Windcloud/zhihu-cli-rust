@@ -7,7 +7,8 @@ use serde_json::Value;
 
 use crate::client::{ImageInfo, ZhihuClient};
 use crate::display::{
-    format_count, hint, info, items, json, scalar, strip_html, success, table, text, warning,
+    format_count, hint, info, items, json, object, python_text, strip_html, success, table, text,
+    truthy, warning,
 };
 use crate::{SilentExit, authenticated_client};
 
@@ -35,9 +36,10 @@ pub(crate) fn follow_question(question_id: &str, unfollow: bool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn collections(limit: i64, as_json: bool) -> Result<()> {
+pub(crate) fn collections(limit: &str, as_json: bool) -> Result<()> {
     let results = authenticated_client()?
-        .get_collections(0, limit)
+        .get_collections("0", limit)
+        .and_then(object)
         .context("Failed to fetch collections")?;
     if as_json {
         return json(&results);
@@ -88,9 +90,10 @@ fn notification_line(notification: &Value) -> String {
     if verb.is_empty() { "—" } else { verb }.to_owned()
 }
 
-pub(crate) fn notifications(limit: i64, offset: i64, as_json: bool) -> Result<()> {
+pub(crate) fn notifications(limit: &str, offset: &str, as_json: bool) -> Result<()> {
     let results = authenticated_client()?
         .get_notifications(limit, offset, "all")
+        .and_then(object)
         .context("Failed to fetch notifications")?;
     if as_json {
         return json(&results);
@@ -106,7 +109,7 @@ pub(crate) fn notifications(limit: i64, offset: i64, as_json: bool) -> Result<()
         .iter()
         .enumerate()
         .map(|(index, notification)| {
-            let read = if notification["is_read"].as_bool().unwrap_or(false) {
+            let read = if truthy(&notification["is_read"]) {
                 "✓"
             } else {
                 "·"
@@ -121,7 +124,7 @@ pub(crate) fn notifications(limit: i64, offset: i64, as_json: bool) -> Result<()
     table(" Notifications ", &["#", "Read", "Content"], &rows);
 
     let paging = &results["paging"];
-    if !paging["is_end"].as_bool().unwrap_or(false)
+    if !truthy(&paging["is_end"])
         && let Ok(base) = Url::parse("https://www.zhihu.com/")
         && let Ok(next) = base.join(text(&paging["next"]))
         && let Some((_, offset)) = next
@@ -152,14 +155,15 @@ pub(crate) fn ask(title: &str, detail: &str, topics: &[String], paths: &[PathBuf
     let client = authenticated_client()?;
     let result = upload_images(&client, paths, "question")
         .and_then(|images| client.create_question(title, detail, topics, &images))
+        .and_then(object)
         .context("Failed to create question")?;
-    let id = scalar(&result["id"]);
-    if id.is_empty() || result["id"].as_i64() == Some(0) {
-        warning("Question may have been created but no ID returned");
-    } else {
+    if truthy(&result["id"]) {
+        let id = python_text(&result["id"]);
         success(&format!(
             "Question created!  ID: {id}\n  https://www.zhihu.com/question/{id}"
         ));
+    } else {
+        warning("Question may have been created but no ID returned");
     }
     Ok(())
 }
@@ -171,14 +175,15 @@ pub(crate) fn pin(title: &str, content: &str, paths: &[PathBuf]) -> Result<()> {
     let client = authenticated_client()?;
     let result = upload_images(&client, paths, "pin")
         .and_then(|images| client.create_pin(title, content.trim(), &images))
+        .and_then(object)
         .context("Failed to create pin")?;
-    let id = scalar(&result["id"]);
-    if id.is_empty() || result["id"].as_i64() == Some(0) {
-        warning("Pin may have been created but no ID returned");
-    } else {
+    if truthy(&result["id"]) {
+        let id = python_text(&result["id"]);
         success(&format!(
             "Pin published!  ID: {id}\n  https://www.zhihu.com/pin/{id}"
         ));
+    } else {
+        warning("Pin may have been created but no ID returned");
     }
     Ok(())
 }
@@ -198,14 +203,15 @@ pub(crate) fn article(
     let body = format!("<p>{content}</p>");
     let result = upload_images(&client, paths, "article")
         .and_then(|images| client.create_article(title, &body, topics, &images))
+        .and_then(object)
         .context("Failed to publish article")?;
-    let id = scalar(&result["id"]);
-    if id.is_empty() || result["id"].as_i64() == Some(0) {
-        warning("Article may have been published but no ID returned");
-    } else {
+    if truthy(&result["id"]) {
+        let id = python_text(&result["id"]);
         success(&format!(
             "Article published!  ID: {id}\n  https://zhuanlan.zhihu.com/p/{id}"
         ));
+    } else {
+        warning("Article may have been published but no ID returned");
     }
     Ok(())
 }

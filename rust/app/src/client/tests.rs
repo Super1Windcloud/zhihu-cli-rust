@@ -123,14 +123,13 @@ fn read_request(stream: &mut TcpStream) -> Request {
 
 #[test]
 fn search_sends_the_original_query_and_decodes_json() {
-    let expected = json!({"data": [{"id": 5, "title": "工具 🛠"}]});
+    let expected = json!({"data": [{"id": 18_446_744_073_709_551_617_u128, "title": "工具 🛠"}]});
     let (client, server) = mock_client(vec![(200, expected.clone())]);
-    assert_eq!(
-        client
-            .search("中文 🌐", "people", 10, 20)
-            .expect("search results"),
-        expected
-    );
+    let result = client
+        .search("中文 🌐", "people", "10", "20")
+        .expect("search results");
+    assert_eq!(result, expected);
+    assert_eq!(result["data"][0]["id"].to_string(), "18446744073709551617");
     let requests = server.join().expect("fixture finished");
     assert_eq!(requests[0].method, "GET");
     assert_eq!(
@@ -146,7 +145,7 @@ fn search_sends_the_original_query_and_decodes_json() {
 fn hot_list_falls_back_on_non_auth_failure_and_wraps_arrays() {
     let (client, server) = mock_client(vec![(500, json!({})), (200, json!([{"id": 42}]))]);
     assert_eq!(
-        client.get_hot_list(9).expect("fallback result"),
+        client.get_hot_list("9").expect("fallback result"),
         json!({"data": [{"id": 42}]})
     );
     let requests = server.join().expect("fixture finished");
@@ -161,7 +160,7 @@ fn hot_list_falls_back_on_non_auth_failure_and_wraps_arrays() {
 
     for status in [401, 403] {
         let (client, server) = mock_client(vec![(status, json!({}))]);
-        let error = client.get_hot_list(9).expect_err("auth error");
+        let error = client.get_hot_list("9").expect_err("auth error");
         assert!(error.downcast_ref::<LoginError>().is_some());
         assert_eq!(server.join().expect("fixture finished").len(), 1);
     }

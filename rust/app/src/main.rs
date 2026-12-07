@@ -12,13 +12,12 @@ use std::fmt;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
-use clap::Parser;
 
 use crate::cli::Cli;
 use crate::client::ZhihuClient;
 
 fn main() -> ExitCode {
-    let cli = match Cli::try_parse() {
+    let cli = match Cli::parse_args() {
         Ok(cli) => cli,
         Err(error) if error.kind() == clap::error::ErrorKind::DisplayVersion => {
             println!("zhihu-cli, version {}", env!("CARGO_PKG_VERSION"));

@@ -1,10 +1,11 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::authenticated_client;
 use crate::client::ZhihuClient;
 use crate::display::{
-    error, format_count, info, items, json, scalar, stats, strip_html, table, text,
+    error, format_count, info, items, json, object, require_object, scalar, stats, strip_html,
+    table, text, truthy, type_name,
 };
 
 const UNKNOWN: &str = "—";
@@ -12,13 +13,14 @@ const UNKNOWN: &str = "—";
 pub(crate) fn search(
     query: &str,
     search_type: &str,
-    limit: i64,
-    answers: i64,
+    limit: &str,
+    answers: &str,
     as_json: bool,
 ) -> Result<()> {
     let client = authenticated_client()?;
     let results = client
-        .search(query, search_type, 0, limit)
+        .search(query, search_type, "0", limit)
+        .and_then(object)
         .context("Search failed")?;
     if as_json {
         return json(&results);
@@ -54,9 +56,9 @@ pub(crate) fn search(
             println!("  {} answers", format_count(answer_count));
         }
 
-        if answers > 0 && kind == "search_result" && id != UNKNOWN {
+        if positive(answers) && kind == "search_result" && id != UNKNOWN {
             let question_id = object["question"].get("id").map_or(id, scalar);
-            if let Ok(page) = client.get_question_answers(&question_id, 0, answers, "default") {
+            if let Ok(page) = client.get_question_answers(&question_id, "0", answers, "default") {
                 print_answer_previews(items(&page["data"]));
             }
         }
@@ -65,7 +67,7 @@ pub(crate) fn search(
     Ok(())
 }
 
-pub(crate) fn hot(limit: i64, answers: i64, as_json: bool) -> Result<()> {
+pub(crate) fn hot(limit: &str, answers: &str, as_json: bool) -> Result<()> {
     let client = authenticated_client()?;
     let results = client
         .get_hot_list(limit)
@@ -91,7 +93,7 @@ pub(crate) fn hot(limit: i64, answers: i64, as_json: bool) -> Result<()> {
         let heat = reaction.get("pv").or_else(|| reaction.get("new_pv"));
         let heat = if !detail.is_empty() {
             detail.to_owned()
-        } else if let Some(views) = heat.filter(|value| is_nonzero(value)) {
+        } else if let Some(views) = heat.filter(|value| truthy(value)) {
             format!("{} views", format_count(views))
         } else {
             UNKNOWN.to_owned()
@@ -100,9 +102,9 @@ pub(crate) fn hot(limit: i64, answers: i64, as_json: bool) -> Result<()> {
         println!("\n  {}. {title}  ", index + 1);
         println!("  {heat}");
 
-        if answers > 0 && is_nonzero(&target["id"]) {
+        if positive(answers) && truthy(&target["id"]) {
             let question_id = scalar(&target["id"]);
-            let page = client.get_question_answers(&question_id, 0, answers, "default");
+            let page = client.get_question_answers(&question_id, "0", answers, "default");
             let data = page.as_ref().map_or(&[][..], |value| items(&value["data"]));
             if data.is_empty() {
                 println!("    No answers");
@@ -124,13 +126,8 @@ fn print_answer_previews(data: &[Value]) {
     }
 }
 
-fn is_nonzero(value: &Value) -> bool {
-    match value {
-        Value::Number(count) => count.as_f64().is_some_and(|number| number != 0.0),
-        Value::String(count) => !count.is_empty(),
-        Value::Bool(flag) => *flag,
-        _ => false,
-    }
+fn positive(decimal: &str) -> bool {
+    decimal != "0" && !decimal.starts_with('-')
 }
 
 pub(crate) fn question(question_id: &str, as_json: bool) -> Result<()> {
@@ -141,6 +138,7 @@ pub(crate) fn question(question_id: &str, as_json: bool) -> Result<()> {
     if as_json {
         return json(&question);
     }
+    require_object(&question)?;
 
     let title = strip_html(question.get("title").map_or(UNKNOWN, text));
     let detail = strip_html(text(&question["detail"]));
@@ -159,10 +157,11 @@ pub(crate) fn question(question_id: &str, as_json: bool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn answers(question_id: &str, limit: i64, as_json: bool, sort_by: &str) -> Result<()> {
+pub(crate) fn answers(question_id: &str, limit: &str, as_json: bool, sort_by: &str) -> Result<()> {
     let client = authenticated_client()?;
     let results = client
-        .get_question_answers(question_id, 0, limit, sort_by)
+        .get_question_answers(question_id, "0", limit, sort_by)
+        .and_then(object)
         .context("Failed to fetch answers")?;
     if as_json {
         return json(&results);
@@ -199,7 +198,7 @@ pub(crate) fn answers(question_id: &str, limit: i64, as_json: bool, sort_by: &st
     Ok(())
 }
 
-pub(crate) fn answer(answer_id: &str, as_json: bool, comments: bool, limit: i64) -> Result<()> {
+pub(crate) fn answer(answer_id: &str, as_json: bool, comments: bool, limit: &str) -> Result<()> {
     let client = authenticated_client()?;
     let answer = client
         .get_answer(answer_id)
@@ -207,6 +206,7 @@ pub(crate) fn answer(answer_id: &str, as_json: bool, comments: bool, limit: i64)
     if as_json {
         return json(&answer);
     }
+    require_object(&answer)?;
 
     let author = answer["author"].get("name").map_or("Anonymous", text);
     let body = strip_html(answer.get("content").map_or(UNKNOWN, text));
@@ -221,7 +221,7 @@ pub(crate) fn answer(answer_id: &str, as_json: bool, comments: bool, limit: i64)
 
     if comments {
         let data = collect_answer_comments(limit, |offset, page_size| {
-            client.get_answer_comments(answer_id, offset, page_size, "normal")
+            client.get_answer_comments(answer_id, &offset.to_string(), page_size, "normal")
         });
         match data {
             Ok(data) if data.is_empty() => info("No comments"),
@@ -236,21 +236,31 @@ pub(crate) fn answer(answer_id: &str, as_json: bool, comments: bool, limit: i64)
 }
 
 fn collect_answer_comments(
-    limit: i64,
-    mut fetch: impl FnMut(i64, i64) -> Result<Value>,
+    limit: &str,
+    mut fetch: impl FnMut(usize, &str) -> Result<Value>,
 ) -> Result<Vec<Value>> {
-    const PAGE_SIZE: i64 = 20;
+    const PAGE_SIZE: &str = "20";
+    let limited = positive(limit);
     let mut all = Vec::new();
-    let mut offset = 0_i64;
+    let mut offset = 0_usize;
     loop {
-        let mut page = fetch(offset, if limit > 0 { limit } else { PAGE_SIZE })?;
-        let Some(Value::Array(data)) = page.get_mut("data").map(Value::take) else {
-            break;
+        let mut page = object(fetch(offset, if limited { limit } else { PAGE_SIZE })?)?;
+        let data = match page.get_mut("data").map(Value::take) {
+            Some(Value::Array(data)) => data,
+            None => Vec::new(),
+            Some(_) if limited => Vec::new(),
+            Some(other) => bail!("'{}' object is not iterable", type_name(&other)),
         };
 
-        let page_count = i64::try_from(data.len()).context("Too many comments")?;
+        let page_count = data.len();
         all.extend(data);
-        if limit > 0 || page_count == 0 || page["paging"].get("is_end").is_none_or(is_nonzero) {
+        if limited {
+            break;
+        }
+        if let Some(paging) = page.get("paging") {
+            require_object(paging)?;
+        }
+        if page_count == 0 || page["paging"].get("is_end").is_none_or(truthy) {
             break;
         }
         offset = offset
@@ -268,7 +278,7 @@ fn print_comments(data: &[Value], indent: &str) {
     }
 }
 
-pub(crate) fn feed(limit: i64, as_json: bool) -> Result<()> {
+pub(crate) fn feed(limit: &str, as_json: bool) -> Result<()> {
     let client = authenticated_client()?;
     let results = client.get_feed(limit).context("Failed to fetch feed")?;
     if as_json {
@@ -301,7 +311,7 @@ pub(crate) fn feed(limit: i64, as_json: bool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn feeds(limit: i64, comment_limit: i64) -> Result<()> {
+pub(crate) fn feeds(limit: &str, comment_limit: &str) -> Result<()> {
     let client = authenticated_client()?;
     let results = client.get_feed(limit).context("Failed to fetch feed")?;
     let data = items(&results["data"]);
@@ -332,7 +342,7 @@ pub(crate) fn feeds(limit: i64, comment_limit: i64) -> Result<()> {
         if !body.is_empty() {
             println!("  {body}");
         }
-        if comment_limit > 0 && kind == "answer" {
+        if positive(comment_limit) && kind == "answer" {
             print_feed_comments(&client, &id, comment_limit);
         }
     }
@@ -366,8 +376,8 @@ impl<'a> FeedEntry<'a> {
     }
 }
 
-fn print_feed_comments(client: &ZhihuClient, answer_id: &str, limit: i64) {
-    let page = client.get_answer_comments(answer_id, 0, limit, "normal");
+fn print_feed_comments(client: &ZhihuClient, answer_id: &str, limit: &str) {
+    let page = client.get_answer_comments(answer_id, "0", limit, "normal");
     let data = page.as_ref().map_or(&[][..], |value| items(&value["data"]));
     if data.is_empty() {
         println!("    No comments");
@@ -384,6 +394,7 @@ pub(crate) fn topic(topic_id: &str, as_json: bool) -> Result<()> {
     if as_json {
         return json(&topic);
     }
+    require_object(&topic)?;
 
     let name = topic.get("name").map_or(UNKNOWN, text);
     let intro = strip_html(text(&topic["introduction"]));
@@ -399,7 +410,7 @@ pub(crate) fn topic(topic_id: &str, as_json: bool) -> Result<()> {
         ])
     );
 
-    if let Ok(results) = client.get_topic_hot_questions(topic_id, 0, 10) {
+    if let Ok(results) = client.get_topic_hot_questions(topic_id, "0", "10") {
         let data = items(&results["data"]);
         if !data.is_empty() {
             let rows: Vec<_> = data
@@ -430,8 +441,8 @@ mod tests {
     #[test]
     fn comments_advance_by_result_count_and_stop_on_empty_page() {
         let mut requests = Vec::new();
-        let comments = collect_answer_comments(0, |offset, limit| {
-            requests.push((offset, limit));
+        let comments = collect_answer_comments("0", |offset, limit| {
+            requests.push((offset, limit.to_owned()));
             Ok(match offset {
                 0 => json!({"data": [{"id": 1}, {"id": 2}], "paging": {"is_end": false}}),
                 2 => json!({"data": [{"id": 3}], "paging": {"is_end": false}}),
@@ -439,7 +450,10 @@ mod tests {
             })
         })
         .expect("mocked comment pages are valid");
-        assert_eq!(requests, [(0, 20), (2, 20), (3, 20)]);
+        assert_eq!(
+            requests,
+            [(0, "20".into()), (2, "20".into()), (3, "20".into())]
+        );
         assert_eq!(
             comments,
             [json!({"id": 1}), json!({"id": 2}), json!({"id": 3})]
@@ -449,12 +463,12 @@ mod tests {
     #[test]
     fn comments_with_an_explicit_limit_request_a_single_page() {
         let mut requests = Vec::new();
-        let comments = collect_answer_comments(2, |offset, limit| {
-            requests.push((offset, limit));
+        let comments = collect_answer_comments("2", |offset, limit| {
+            requests.push((offset, limit.to_owned()));
             Ok(json!({"data": [{"id": 1}], "paging": {"is_end": false}}))
         })
         .expect("mocked comment page is valid");
-        assert_eq!(requests, [(0, 2)]);
+        assert_eq!(requests, [(0, "2".into())]);
         assert_eq!(comments, [json!({"id": 1})]);
     }
 

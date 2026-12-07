@@ -170,8 +170,8 @@ impl ZhihuClient {
         &self,
         keyword: &str,
         search_type: &str,
-        offset: i64,
-        limit: i64,
+        offset: &str,
+        limit: &str,
     ) -> Result<Value> {
         self.get(
             endpoint(&self.urls.v4, &["search_v3"])?,
@@ -180,8 +180,8 @@ impl ZhihuClient {
                 ("t", search_type),
                 ("q", keyword),
                 ("correction", "1"),
-                ("offset", &offset.to_string()),
-                ("limit", &limit.to_string()),
+                ("offset", offset),
+                ("limit", limit),
                 ("filter_fields", "lc_idx"),
                 ("lc_idx", "0"),
                 ("show_all_topics", "0"),
@@ -190,17 +190,16 @@ impl ZhihuClient {
         )
     }
 
-    pub(crate) fn get_hot_list(&self, limit: i64) -> Result<Value> {
-        let limit = limit.to_string();
+    pub(crate) fn get_hot_list(&self, limit: &str) -> Result<Value> {
         let result = self.get(
             endpoint(&self.urls.v4, &["creators", "rank", "hot"])?,
-            &[("domain", "0"), ("limit", &limit)],
+            &[("domain", "0"), ("limit", limit)],
         );
         match result {
             Err(error) if error.downcast_ref::<LoginError>().is_none() => {
                 let fallback =
                     endpoint(&self.urls.v3, &["feed", "topstory", "hot-lists", "total"])?;
-                self.get(fallback, &[("limit", &limit)]).map(data_list)
+                self.get(fallback, &[("limit", limit)]).map(data_list)
             }
             other => other.map(data_list),
         }
@@ -222,8 +221,8 @@ impl ZhihuClient {
     pub(crate) fn get_question_answers(
         &self,
         question_id: &str,
-        offset: i64,
-        limit: i64,
+        offset: &str,
+        limit: &str,
         sort_by: &str,
     ) -> Result<Value> {
         self.get(
@@ -233,8 +232,8 @@ impl ZhihuClient {
                     "include",
                     "data[*].content,voteup_count,comment_count,created_time,updated_time,author",
                 ),
-                ("offset", &offset.to_string()),
-                ("limit", &limit.to_string()),
+                ("offset", offset),
+                ("limit", limit),
                 ("sort_by", sort_by),
             ],
         )
@@ -260,8 +259,8 @@ impl ZhihuClient {
     pub(crate) fn get_user_answers(
         &self,
         url_token: &str,
-        offset: i64,
-        limit: i64,
+        offset: &str,
+        limit: &str,
         sort_by: &str,
     ) -> Result<Value> {
         self.get(
@@ -271,8 +270,8 @@ impl ZhihuClient {
                     "include",
                     "data[*].content,voteup_count,comment_count,created_time,question",
                 ),
-                ("offset", &offset.to_string()),
-                ("limit", &limit.to_string()),
+                ("offset", offset),
+                ("limit", limit),
                 ("sort_by", sort_by),
             ],
         )
@@ -281,8 +280,8 @@ impl ZhihuClient {
     pub(crate) fn get_user_articles(
         &self,
         url_token: &str,
-        offset: i64,
-        limit: i64,
+        offset: &str,
+        limit: &str,
         sort_by: &str,
     ) -> Result<Value> {
         self.get(
@@ -292,18 +291,28 @@ impl ZhihuClient {
                     "include",
                     "data[*].content,voteup_count,comment_count,created_time,updated_time",
                 ),
-                ("offset", &offset.to_string()),
-                ("limit", &limit.to_string()),
+                ("offset", offset),
+                ("limit", limit),
                 ("sort_by", sort_by),
             ],
         )
     }
 
-    pub(crate) fn get_followers(&self, url_token: &str, offset: i64, limit: i64) -> Result<Value> {
+    pub(crate) fn get_followers(
+        &self,
+        url_token: &str,
+        offset: &str,
+        limit: &str,
+    ) -> Result<Value> {
         self.get_member_relation(url_token, "followers", offset, limit)
     }
 
-    pub(crate) fn get_following(&self, url_token: &str, offset: i64, limit: i64) -> Result<Value> {
+    pub(crate) fn get_following(
+        &self,
+        url_token: &str,
+        offset: &str,
+        limit: &str,
+    ) -> Result<Value> {
         self.get_member_relation(url_token, "followees", offset, limit)
     }
 
@@ -311,8 +320,8 @@ impl ZhihuClient {
         &self,
         url_token: &str,
         relation: &str,
-        offset: i64,
-        limit: i64,
+        offset: &str,
+        limit: &str,
     ) -> Result<Value> {
         self.get(
             endpoint(&self.urls.v4, &["members", url_token, relation])?,
@@ -321,20 +330,16 @@ impl ZhihuClient {
                     "include",
                     "data[*].answer_count,articles_count,follower_count",
                 ),
-                ("offset", &offset.to_string()),
-                ("limit", &limit.to_string()),
+                ("offset", offset),
+                ("limit", limit),
             ],
         )
     }
 
-    pub(crate) fn get_feed(&self, limit: i64) -> Result<Value> {
+    pub(crate) fn get_feed(&self, limit: &str) -> Result<Value> {
         self.get(
             endpoint(&self.urls.v3, &["feed", "topstory", "recommend"])?,
-            &[
-                ("page_number", "1"),
-                ("limit", &limit.to_string()),
-                ("action", "down"),
-            ],
+            &[("page_number", "1"), ("limit", limit), ("action", "down")],
         )
         .map(data_list)
     }
@@ -346,37 +351,34 @@ impl ZhihuClient {
     pub(crate) fn get_topic_hot_questions(
         &self,
         topic_id: &str,
-        offset: i64,
-        limit: i64,
+        offset: &str,
+        limit: &str,
     ) -> Result<Value> {
         self.get(
             endpoint(&self.urls.v4, &["topics", topic_id, "feeds", "essence"])?,
-            &[
-                ("offset", &offset.to_string()),
-                ("limit", &limit.to_string()),
-            ],
+            &[("offset", offset), ("limit", limit)],
         )
     }
 
     pub(crate) fn get_answer_comments(
         &self,
         answer_id: &str,
-        offset: i64,
-        limit: i64,
+        offset: &str,
+        limit: &str,
         order: &str,
     ) -> Result<Value> {
         self.get(
             endpoint(&self.urls.v4, &["answers", answer_id, "comments"])?,
             &[
-                ("offset", &offset.to_string()),
-                ("limit", &limit.to_string()),
+                ("offset", offset),
+                ("limit", limit),
                 ("order", order),
                 ("status", "open"),
             ],
         )
     }
 
-    pub(crate) fn get_collections(&self, offset: i64, limit: i64) -> Result<Value> {
+    pub(crate) fn get_collections(&self, offset: &str, limit: &str) -> Result<Value> {
         let me = self.get_self_info()?;
         let url_token = me["url_token"]
             .as_str()
@@ -386,25 +388,22 @@ impl ZhihuClient {
             ))?;
         self.get(
             endpoint(&self.urls.v4, &["members", url_token, "favlists"])?,
-            &[
-                ("offset", &offset.to_string()),
-                ("limit", &limit.to_string()),
-            ],
+            &[("offset", offset), ("limit", limit)],
         )
     }
 
     pub(crate) fn get_notifications(
         &self,
-        limit: i64,
-        offset: i64,
+        limit: &str,
+        offset: &str,
         entry_name: &str,
     ) -> Result<Value> {
         self.get(
             endpoint(&self.urls.v4, &["notifications", "v2", "recent"])?,
             &[
-                ("limit", &limit.to_string()),
+                ("limit", limit),
                 ("entry_name", entry_name),
-                ("offset", &offset.to_string()),
+                ("offset", offset),
             ],
         )
     }

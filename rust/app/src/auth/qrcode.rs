@@ -13,7 +13,7 @@ use reqwest::{StatusCode, Url};
 use serde_json::{Value, json};
 
 use super::{
-    Cookies, HOME_URL, REQUIRED_COOKIES, cookies_for_url, parse_cookies, private_tempfile, truthy,
+    Cookies, HOME_URL, cookies_for_url, has_required_cookies, parse_cookies, private_tempfile,
 };
 use crate::client::{browser_headers, http_builder};
 use crate::display;
@@ -28,14 +28,6 @@ const PNG_FILE: &str = "login_qrcode.png";
 const INITIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL_TIMEOUT: Duration = Duration::from_secs(120);
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
-const RETRY_INTERVAL: Duration = Duration::from_secs(1);
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum ScanProgress {
-    Waiting,
-    Scanned,
-    Confirmed,
-}
 
 struct LoginSession {
     client: Client,
@@ -81,137 +73,64 @@ impl LoginSession {
         cookies
     }
 
-    fn cookies_from_scan(&self, scan_url: &Url, info: &Value) -> Cookies {
-        let cookies = self.cookies(scan_url);
+    fn apply_scan_cookies(&self, info: &Value) {
         for (name, value) in scan_cookies(info) {
-            if !cookie_present(&cookies, &name) {
-                self.jar.add_cookie_str(
-                    &format!("{name}={value}; Domain=zhihu.com; Path=/; Secure"),
-                    &self.home,
-                );
-            }
+            self.jar.add_cookie_str(
+                &format!("{name}={value}; Domain=zhihu.com; Path=/; Secure"),
+                &self.home,
+            );
         }
-        self.cookies(scan_url)
     }
 
-    fn poll(
-        &self,
-        scan_url: &Url,
-        timeout: Duration,
-        mut report: impl FnMut(ScanProgress),
-    ) -> Result<Cookies> {
+    fn scan_request(&self, url: &Url) -> RequestBuilder {
+        let request = self
+            .client
+            .get(url.clone())
+            .timeout(INITIAL_TIMEOUT)
+            .header(REFERER, "https://www.zhihu.com/signin?next=%2F")
+            .header(ACCEPT, "*/*")
+            .header("sec-fetch-dest", "empty")
+            .header("sec-fetch-mode", "cors")
+            .header("sec-fetch-site", "same-origin")
+            .header("x-zse-93", "101_3_3.0");
+        self.with_xsrf(request, url)
+    }
+
+    fn poll(&self, scan_url: &Url, timeout: Duration) -> Result<Cookies> {
         let expiry = Instant::now() + timeout;
         if !cookie_present(&cookies_for_url(&self.jar, scan_url), "_xsrf") {
-            let _ = self
-                .client
-                .get(SIGN_IN_URL)
-                .timeout(INITIAL_TIMEOUT.min(timeout))
-                .send();
+            let _ = self.client.get(SIGN_IN_URL).timeout(INITIAL_TIMEOUT).send();
         }
 
-        let mut progress = ScanProgress::Waiting;
-        let mut tried_profile = false;
-        let mut last_issue = None;
-        while let Some(remaining) = expiry.checked_duration_since(Instant::now()) {
-            let delay = if last_issue.is_some() {
-                RETRY_INTERVAL
-            } else {
-                POLL_INTERVAL
+        while Instant::now() < expiry {
+            thread::sleep(POLL_INTERVAL);
+            let Ok(response) = self.scan_request(scan_url).send() else {
+                continue;
             };
-            if remaining <= delay {
+            if !matches!(response.status(), StatusCode::OK | StatusCode::CREATED) {
+                continue;
+            }
+
+            let info = display::object(response.json().unwrap_or_else(|_| json!({})))?;
+            if scan_confirmed(&info)? || cookie_present(&self.cookies(scan_url), "z_c0") {
                 break;
             }
-            thread::sleep(delay);
-            let request = self
-                .client
-                .get(scan_url.clone())
-                .timeout(INITIAL_TIMEOUT.min(remaining - delay))
-                .header(REFERER, "https://www.zhihu.com/signin?next=%2F")
-                .header(ACCEPT, "*/*")
-                .header("sec-fetch-dest", "empty")
-                .header("sec-fetch-mode", "cors")
-                .header("sec-fetch-site", "same-origin")
-                .header("x-zse-93", "101_3_3.0");
-            let response = match self.with_xsrf(request, scan_url).send() {
-                Ok(response) => response,
-                Err(error) => {
-                    last_issue = Some(error.without_url().to_string());
-                    continue;
-                }
-            };
-            let status = response.status();
-            if status.is_server_error() {
-                last_issue = Some(format!("HTTP {}", status.as_u16()));
-                continue;
-            }
-            if !status.is_success() {
-                let code = response
-                    .json::<Value>()
-                    .ok()
-                    .and_then(|body| body["error"]["code"].as_i64());
-                if log::log_enabled!(log::Level::Debug) {
-                    let cookies = cookies_for_url(&self.jar, scan_url);
-                    log::debug!(
-                        "QR poll rejected (CSRF cookie present: {}, device cookie present: {})",
-                        cookie_present(&cookies, "_xsrf"),
-                        cookie_present(&cookies, "d_c0"),
-                    );
-                }
-                let reason = scan_http_error(status);
-                let http_code = status.as_u16();
-                if let Some(code) = code {
-                    bail!("{reason}（HTTP {http_code}，错误码 {code}）");
-                }
-                bail!("{reason}（HTTP {http_code}）");
-            }
 
-            let info = response.json::<Value>().unwrap_or(Value::Null);
-            last_issue = (!info.is_object()).then(|| "知乎返回了无法解析的扫码状态".to_owned());
-            let mut cookies = self.cookies_from_scan(scan_url, &info);
-            let observed = if scan_confirmed(&info) || cookie_present(&cookies, "z_c0") {
-                ScanProgress::Confirmed
-            } else if scan_status(&info) == Some(1) {
-                ScanProgress::Scanned
-            } else {
-                ScanProgress::Waiting
-            };
-            if observed > progress {
-                progress = observed;
-                report(progress);
-            }
-            if progress != ScanProgress::Confirmed {
-                continue;
-            }
-            if qr_cookies_complete(&cookies) {
-                return Ok(cookies);
-            }
-
-            let profile_timeout =
-                INITIAL_TIMEOUT.min(expiry.saturating_duration_since(Instant::now()));
-            if !tried_profile && !profile_timeout.is_zero() {
-                tried_profile = true;
-                let request = self.client.get(self.me.clone()).timeout(profile_timeout);
-                let _ = self.with_xsrf(request, &self.me).send();
-                cookies = self.cookies(scan_url);
-                if qr_cookies_complete(&cookies) {
-                    return Ok(cookies);
-                }
+            self.apply_scan_cookies(&info);
+            if cookie_present(&self.cookies(scan_url), "z_c0") {
+                break;
             }
         }
 
-        if progress == ScanProgress::Confirmed {
-            let cookies = self.cookies(scan_url);
-            let missing = REQUIRED_COOKIES
-                .into_iter()
-                .filter(|name| !cookie_present(&cookies, name))
-                .collect::<Vec<_>>()
-                .join("、");
-            bail!("手机已确认登录，但知乎未返回完整会话（缺少 {missing}）");
+        let mut cookies = self.cookies(scan_url);
+        if !cookie_present(&cookies, "z_c0") {
+            let _ = self.scan_request(&self.me).send();
+            cookies = self.cookies(scan_url);
         }
-        if let Some(issue) = last_issue {
-            bail!("二维码状态查询超时（{issue}）");
+        if !has_required_cookies(&cookies) {
+            bail!("二维码登录超时或未完成确认（未获取到 z_c0）");
         }
-        bail!("二维码登录超时，请重新扫码并在手机上确认登录");
+        Ok(cookies)
     }
 }
 
@@ -219,31 +138,19 @@ fn cookie_present(cookies: &Cookies, name: &str) -> bool {
     cookies.get(name).is_some_and(|value| !value.is_empty())
 }
 
-fn qr_cookies_complete(cookies: &Cookies) -> bool {
-    REQUIRED_COOKIES
-        .into_iter()
-        .all(|name| cookie_present(cookies, name))
-}
-
-fn scan_http_error(status: StatusCode) -> &'static str {
-    match status {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => "知乎拒绝了二维码状态查询",
-        StatusCode::NOT_FOUND | StatusCode::GONE => "二维码已失效，请重新扫码",
-        StatusCode::TOO_MANY_REQUESTS => "知乎限制了二维码状态查询，请稍后重试",
-        _ => "知乎二维码状态查询失败",
-    }
-}
-
 fn scan_cookies(info: &Value) -> Cookies {
-    let mut cookies = info["cookie"]
+    let cookie = if display::truthy(&info["cookie"]) {
+        &info["cookie"]
+    } else {
+        &info["cookies"]
+    };
+    let mut cookies = cookie
         .as_str()
-        .filter(|value| !value.is_empty())
-        .or_else(|| info["cookies"].as_str())
         .filter(|value| value.contains("z_c0"))
         .map(parse_cookies)
         .unwrap_or_default();
-    if let Some(value) = info["z_c0"].as_str().filter(|value| !value.is_empty()) {
-        cookies.insert("z_c0".to_owned(), value.to_owned());
+    if display::truthy(&info["z_c0"]) {
+        cookies.insert("z_c0".to_owned(), display::python_text(&info["z_c0"]));
     }
     const COOKIE_ATTRIBUTES: &[&str] = &[
         "domain",
@@ -257,7 +164,8 @@ fn scan_cookies(info: &Value) -> Cookies {
         "partitioned",
     ];
     cookies.retain(|name, value| {
-        HeaderName::from_bytes(name.as_bytes()).is_ok()
+        !name.is_empty()
+            && HeaderName::from_bytes(name.as_bytes()).is_ok()
             && HeaderValue::from_str(value).is_ok()
             && !COOKIE_ATTRIBUTES
                 .iter()
@@ -266,25 +174,34 @@ fn scan_cookies(info: &Value) -> Cookies {
     cookies
 }
 
-fn scan_status(info: &Value) -> Option<i64> {
+fn scan_confirmed(info: &Value) -> Result<bool> {
     let status = &info["status"];
-    status.as_i64().or_else(|| status.as_str()?.parse().ok())
-}
-
-fn scan_confirmed(info: &Value) -> bool {
-    let status = info["login_status"]
-        .as_str()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_uppercase();
-    matches!(
+    if status.is_boolean() || matches!(status.as_f64(), Some(0.0 | 1.0)) {
+        return Ok(false);
+    }
+    if display::truthy(&info["access_token"]) || !info["user_id"].is_null() {
+        return Ok(true);
+    }
+    let login_status = &info["login_status"];
+    let status = if display::truthy(login_status) {
+        login_status
+            .as_str()
+            .with_context(|| {
+                format!(
+                    "'{}' object has no attribute 'strip'",
+                    display::type_name(login_status)
+                )
+            })?
+            .trim()
+            .to_uppercase()
+    } else {
+        String::new()
+    };
+    Ok(matches!(
         status.as_str(),
         "CONFIRMED" | "LOGIN_SUCCESS" | "SUCCESS" | "OK" | "LOGGED_IN"
-    ) || info["logged_in"].as_bool() == Some(true)
-        || (!matches!(scan_status(info), Some(0 | 1))
-            && (truthy(&info["access_token"])
-                || truthy(&info["user_id"])
-                || info["success"].as_bool() == Some(true)))
+    ) || info["success"] == true
+        || info["logged_in"] == true)
 }
 
 pub(super) fn login(directory: &Path) -> Result<Cookies> {
@@ -296,12 +213,12 @@ pub(super) fn login(directory: &Path) -> Result<Cookies> {
         .context("Failed to load login page")?;
     log::debug!("QR sign-in page HTTP {}", sign_in.status().as_u16());
     drop(sign_in);
-    let device_url = Url::parse(DEVICE_URL)?;
-    let request = session.client.post(device_url.clone()).json(&json!({}));
     log_preparation_step(
         "device initialization",
         session
-            .with_xsrf(request, &device_url)
+            .client
+            .post(DEVICE_URL)
+            .json(&json!({}))
             .timeout(INITIAL_TIMEOUT)
             .send(),
     );
@@ -341,11 +258,7 @@ pub(super) fn login(directory: &Path) -> Result<Cookies> {
         .path_segments_mut()
         .map_err(|()| anyhow::anyhow!("Invalid QR code API URL"))?
         .extend([token, "scan_info"]);
-    session.poll(&scan_url, POLL_TIMEOUT, |progress| match progress {
-        ScanProgress::Waiting => (),
-        ScanProgress::Scanned => display::info("已扫码，请在手机上确认登录"),
-        ScanProgress::Confirmed => display::info("手机已确认，正在完成登录…"),
-    })
+    session.poll(&scan_url, POLL_TIMEOUT)
 }
 
 fn log_preparation_step(step: &str, response: reqwest::Result<Response>) {
@@ -438,28 +351,22 @@ mod tests {
     }
 
     #[test]
-    fn qr_confirmation_requires_scan_confirmation_or_a_session_cookie() {
-        assert!(!scan_confirmed(&json!({"status": 0})));
-        assert!(!scan_confirmed(&json!({"status": 1, "user_id": "123"})));
-        assert!(scan_confirmed(&json!({
-            "status": 1,
-            "login_status": "CONFIRMED",
-            "user_id": "123"
-        })));
-        assert!(scan_confirmed(&json!({"user_id": "123"})));
-        assert!(scan_confirmed(&json!({"login_status": "  success  "})));
-        assert!(scan_confirmed(&json!({"success": true})));
+    fn qr_confirmation_follows_python_status_precedence() -> Result<()> {
+        assert!(!scan_confirmed(&json!({"status": 0}))?);
+        assert!(!scan_confirmed(
+            &json!({"status": 1, "login_status": "CONFIRMED", "user_id": "123"})
+        )?);
+        assert!(scan_confirmed(&json!({"status": "1", "user_id": 0}))?);
+        assert!(scan_confirmed(&json!({"login_status": " success "}))?);
+        assert!(scan_confirmed(&json!({"success": true}))?);
         let cookies = scan_cookies(&json!({
             "cookies": "z_c0=fake; _xsrf=x; d_c0=d; Path=/; Domain=.zhihu.com; Secure",
             "z_c0": "latest"
         }));
-        assert!(qr_cookies_complete(&cookies));
-        assert_eq!(
-            cookies.len(),
-            3,
-            "Set-Cookie attributes are not session cookies"
-        );
+        assert!(has_required_cookies(&cookies));
+        assert_eq!(cookies.len(), 3);
         assert_eq!(cookies.get("z_c0").map(String::as_str), Some("latest"));
+        Ok(())
     }
 
     const SCAN_PATH: &str = "/qrcode/token/scan_info";
@@ -523,29 +430,20 @@ mod tests {
     }
 
     #[test]
-    fn qr_poll_reports_progress_and_waits_for_cookies_after_confirmation() -> Result<()> {
+    fn qr_poll_retries_rejected_requests_until_the_session_arrives() -> Result<()> {
         let (session, scan_url, server) = poll_fixture(&[
-            (SCAN_PATH, 200, "", r#"{"status":"1"}"#),
+            (SCAN_PATH, 403, "", r#"{"error":{"code":40352}}"#),
+            (SCAN_PATH, 200, "", r#"{"status":1}"#),
             (
                 SCAN_PATH,
-                200,
-                "",
-                r#"{"status":1,"login_status":"CONFIRMED"}"#,
-            ),
-            (PROFILE_PATH, 401, "", ""),
-            (
-                SCAN_PATH,
-                204,
-                "Set-Cookie: z_c0=mock-session; Path=/; HttpOnly\r\n\
-                 Set-Cookie: d_c0=mock-device; Path=/\r\n",
-                "",
+                201,
+                "Set-Cookie: z_c0=mock-session; Path=/; HttpOnly\r\nSet-Cookie: d_c0=mock-device; Path=/\r\n",
+                r#"{"user_id":"42"}"#,
             ),
         ])?;
-        let mut events = Vec::new();
-        let cookies = session.poll(&scan_url, Duration::from_secs(3), |step| events.push(step))?;
+        let cookies = session.poll(&scan_url, Duration::from_secs(3))?;
         server.join().expect("QR fixture server did not panic")?;
-        assert_eq!(events, [ScanProgress::Scanned, ScanProgress::Confirmed]);
-        assert!(qr_cookies_complete(&cookies));
+        assert!(has_required_cookies(&cookies));
         assert_eq!(
             cookies.get("z_c0").map(String::as_str),
             Some("mock-session")
@@ -554,42 +452,45 @@ mod tests {
     }
 
     #[test]
-    fn qr_poll_completes_a_partially_delivered_session() -> Result<()> {
+    fn qr_poll_checks_profile_once_after_confirmation_without_session() -> Result<()> {
         let (session, scan_url, server) = poll_fixture(&[
             (
                 SCAN_PATH,
                 200,
-                "Set-Cookie: z_c0=mock-session; Path=/; HttpOnly\r\n",
-                r#"{"user_id":"42"}"#,
+                "",
+                r#"{"user_id":"42","cookie":"z_c0=body; d_c0=body"}"#,
             ),
             (
                 PROFILE_PATH,
                 200,
-                "Set-Cookie: d_c0=mock-device; Path=/\r\n",
+                "Set-Cookie: z_c0=profile-session; Path=/; HttpOnly\r\nSet-Cookie: d_c0=profile-device; Path=/\r\n",
                 "{}",
             ),
         ])?;
-        let cookies = session.poll(&scan_url, Duration::from_secs(3), |_| {})?;
+        let cookies = session.poll(&scan_url, Duration::from_secs(3))?;
         server.join().expect("QR fixture server did not panic")?;
-        assert!(qr_cookies_complete(&cookies));
+        assert_eq!(
+            cookies.get("z_c0").map(String::as_str),
+            Some("profile-session")
+        );
         Ok(())
     }
 
     #[test]
-    fn qr_poll_reports_rejection_without_exposing_the_token() -> Result<()> {
+    fn qr_poll_requires_all_cookie_names_even_after_confirmation() -> Result<()> {
         let (session, scan_url, server) = poll_fixture(&[(
             SCAN_PATH,
-            403,
-            "",
-            r#"{"error":{"code":40352,"message":"mock token"}}"#,
+            200,
+            "Set-Cookie: z_c0=mock-session; Path=/; HttpOnly\r\n",
+            r#"{"user_id":"42"}"#,
         )])?;
         let error = session
-            .poll(&scan_url, Duration::from_secs(2), |_| {})
-            .expect_err("HTTP 403 must end polling");
+            .poll(&scan_url, Duration::from_secs(3))
+            .expect_err("missing device cookie");
         server.join().expect("QR fixture server did not panic")?;
         assert_eq!(
             error.to_string(),
-            "知乎拒绝了二维码状态查询（HTTP 403，错误码 40352）"
+            "二维码登录超时或未完成确认（未获取到 z_c0）"
         );
         Ok(())
     }
